@@ -1,0 +1,23 @@
+# Raw dataset — 864 MB of parquet, never committed.
+# Obtain it separately and place it here (see README).
+data/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Notebook outputs are stripped before committing (see README)
+# — keep this comment as a reminder, outputs themselves live inside the .ipynb.
+
+# Model artefacts / intermediate results
+artifacts/
+*.pkl
+*.joblib
+
+# macOS
+.DS_Store
+
+# Packaging build output (created by pip install -e .)
+*.egg-info/

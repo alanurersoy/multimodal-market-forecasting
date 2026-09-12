@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lob"
+version = "0.1.0"
+description = "Limit order book research utilities for the multi-modal market forecasting assignment"
+requires-python = ">=3.9"
+dependencies = ["numpy", "pandas", "pyarrow"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
