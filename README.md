@@ -57,6 +57,7 @@ from the data in notebook 01, not settings; see that notebook for the evidence.
 | Notebook | Stage |
 |---|---|
 | `notebooks/01_data_understanding.ipynb` | Data structure, semantics, quality, cross-symbol comparison |
+| `notebooks/02_time_representation.ipynb` | Choosing a time representation: activity profile, clock-grid cost, event-clock units |
 
 ## Notes on committing
 
