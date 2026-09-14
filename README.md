@@ -7,12 +7,19 @@ high-frequency limit order book (LOB) data.
 
 ```
 data/                 raw parquet, NOT in version control (see below)
+config.yaml           research settings: the chronological split, sampling, horizons, targets
 src/lob/
   data.py             loading, time handling, the data contract and its checks
+  config.py           reads and checks config.yaml
+  stats.py            statistics for autocorrelated series (Bartlett bands)
   transforms.py       top of book, fills (auction prints flagged), market moments,
                       the book rebuilt from messages
 notebooks/
   01_data_understanding.ipynb
+  02_time_representation.ipynb
+  03_horizons.ipynb
+  04_targets.ipynb
+  05_predictability.ipynb
 pyproject.toml        makes src/lob importable as `lob`
 ```
 
@@ -57,7 +64,10 @@ from the data in notebook 01, not settings; see that notebook for the evidence.
 | Notebook | Stage |
 |---|---|
 | `notebooks/01_data_understanding.ipynb` | Data structure, semantics, quality, cross-symbol comparison |
-| `notebooks/02_time_representation.ipynb` | Choosing a time representation: activity profile, clock-grid cost, event-clock units |
+| `notebooks/02_time_representation.ipynb` | Choosing a time representation: activity profile, clock-grid cost, event clocks, volatility homogeneity, the open |
+| `notebooks/03_horizons.ipynb` | Choosing the forecast horizons: move size against spread, zero targets, independent observations, message intensity, autocorrelation, signal decay |
+| `notebooks/04_targets.ipynb` | Defining the targets: regression and volatility-scaled classification (recent level with a seasonal correction), their distributions across stocks and horizons, the evaluation rows |
+| `notebooks/05_predictability.ipynb` | Exploring predictability: direction and size of the move against spread, depth, imbalance, order flow, activity, volatility and the recent move |
 
 ## Notes on committing
 

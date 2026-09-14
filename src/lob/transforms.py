@@ -6,6 +6,12 @@
     build_fills           every execution, with who initiated it
     classify_moments      events grouped by timestamp into market "moments"
     rebuild_top_of_book   the best bid/ask rebuilt from the messages alone
+    state_rows            the book row that describes the market at given clock times
+    clock_grid            snapshot positions for a fixed clock grid (calendar time)
+    horizon_targets       clock-time targets: mid-price change over h seconds, in bps
+    class_targets         down / flat / up classes, threshold scaled by past volatility
+    session_bucket        which slot of the session (e.g. 5 minutes) a clock time falls in
+    seasonal_profile      the typical size of an h-second move per slot of the session
 
 This is the module that grows as the research moves on (resampling, features).
 """
@@ -17,7 +23,8 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 
-from .data import AUCTION_MIN_SIZE, AUCTION_WINDOWS, FILL_EVENT, HIDDEN_DIR, PRICE_SCALE, to_ny
+from .data import (AUCTION_MIN_SIZE, AUCTION_WINDOWS, FILL_EVENT, HIDDEN_DIR, PRICE_SCALE,
+                   RTH_END, RTH_START, TZ, to_ny)
 
 
 def build_l1(msg: pd.DataFrame, book: pd.DataFrame) -> pd.DataFrame:
@@ -293,3 +300,158 @@ def rebuild_top_of_book(msg: pd.DataFrame) -> pd.DataFrame:
 
     return pd.DataFrame({"bid": bid, "bid_sz": bid_sz, "ask": ask, "ask_sz": ask_sz,
                          "unknown_order": unknown}, index=msg.index)
+
+
+def state_rows(msg: pd.DataFrame, times) -> np.ndarray:
+    """For each clock time, the msg row whose book state describes the market AT it.
+
+    That is the LAST row of the last MOMENT whose timestamp is at or before the
+    time. Rows sharing a timestamp are one incoming instruction and its
+    consequences, and the orderbook file can lag by one row inside a moment
+    (notebook 01, section 8); the moment's last row is the book once the whole
+    moment has been applied. Nothing after the time is ever used.
+
+    ``times`` are raw int64 nanoseconds (UTC), like ``msg.time``. Returns an array
+    of row positions, -1 where no event has happened yet.
+    """
+    t = msg.time.values
+    moment_end = np.flatnonzero(np.r_[t[1:] != t[:-1], True])
+    k = np.searchsorted(t[moment_end], np.asarray(times, dtype=np.int64), side="right") - 1
+    return np.where(k >= 0, moment_end[np.maximum(k, 0)], -1)
+
+
+def clock_grid(msg: pd.DataFrame, dt: float, start=RTH_START, end=RTH_END) -> pd.DataFrame:
+    """Snapshot positions for a fixed clock grid over one trading day.
+
+    Grid times are start + k * dt (k = 1, 2, ...) up to and including ``end``,
+    in New York time: by default 09:30 + dt, ..., 16:00. For every grid time t:
+
+        time                  t, raw int64 nanoseconds (UTC)
+        state_row             msg row describing the market AT t (see state_rows)
+        first_row, stop_row   the events of the half-open interval (t - dt, t] are
+                              msg rows first_row .. stop_row - 1
+
+    Features are then built per grid row from these positions: STATE variables
+    (prices, spread, depth) from the book at ``state_row``, FLOW variables
+    (fills, volume, message counts) from the rows in the interval.
+
+    Why (t - dt, t]: every event falls in exactly one interval, and nothing after
+    t is used. Because all rows of a moment share a timestamp, a moment is never
+    split across two intervals.
+
+    Gap handling follows by construction. In an interval without events,
+    ``first_row == stop_row`` (flow variables are zero) and ``state_row`` is the
+    same as in the previous interval: a forward fill, which is exact, because the
+    book did not change. Nothing is ever filled backwards.
+    """
+    t = msg.time.values
+    day = to_ny(msg.time.iloc[:1]).dt.date.iloc[0]
+    open_ns = pd.Timestamp.combine(day, start).tz_localize(TZ).value
+    close_ns = pd.Timestamp.combine(day, end).tz_localize(TZ).value
+    step = int(round(dt * 1e9))
+    grid = np.arange(open_ns + step, close_ns + 1, step, dtype=np.int64)
+    return pd.DataFrame({
+        "time": grid,
+        "state_row": state_rows(msg, grid),
+        "first_row": np.searchsorted(t, grid - step, side="right"),
+        "stop_row": np.searchsorted(t, grid, side="right"),
+    })
+
+
+def horizon_targets(msg: pd.DataFrame, book: pd.DataFrame, grid: pd.DataFrame, horizons, end=RTH_END) -> pd.DataFrame:
+    """Clock-time targets for every row of a clock grid, in basis points.
+
+        ret_<h>s_bps(t) = (mid(t + h) - mid(t)) / mid(t) * 10,000
+
+    with both mid-prices read through ``state_rows`` (the book at the last moment
+    end at or before the time). Basis points, not ticks, so that the three stocks
+    are comparable: one tick is about 0.47 bp on AMZN but 0.20 bp on BRK.B.
+
+    End-of-day rule: rows whose horizon ends after the session close
+    (t + h > ``end``) get NaN and must be dropped, horizon by horizon. What goes
+    wrong otherwise depends on the file: in the 13 files cut at 15:59:59 the book
+    simply stops, so an "h-second" change would silently be measured over a
+    shorter span; in the two 2026-03-16 files it would reach into after-hours
+    trading. Rows before the first event of the file also get NaN.
+
+    ``grid`` is the output of ``clock_grid``. Returns one column per horizon,
+    aligned with ``grid``.
+    """
+    horizons = list(horizons)
+    if len(set(horizons)) != len(horizons):
+        raise ValueError(f"duplicate horizons {horizons}: each horizon becomes one column")
+    mid = (book.buy1.values + book.sell1.values) / 2
+    t = grid.time.values
+    day = to_ny(msg.time.iloc[:1]).dt.date.iloc[0]
+    close_ns = pd.Timestamp.combine(day, end).tz_localize(TZ).value
+    now_row = grid.state_row.values
+    now = np.where(now_row >= 0, mid[np.maximum(now_row, 0)], np.nan)
+    out = {}
+    for h in horizons:
+        later_t = t + int(round(h * 1e9))
+        later_row = state_rows(msg, later_t)
+        ret = (mid[np.maximum(later_row, 0)] - now) / now * 1e4
+        ret[(later_t > close_ns) | (later_row < 0)] = np.nan
+        out[f"ret_{h:g}s_bps"] = ret
+    return pd.DataFrame(out, index=grid.index)
+
+
+def class_targets(ret: pd.Series, h: float, dt: float, k: float, window_s: float, known_s: float,
+                  scale: pd.Series = None) -> pd.DataFrame:
+    """Three-class target from one h-second return column of ONE day's clock grid.
+
+        cls(t) = +1 (up)    if ret(t) >  tau(t)
+                  0 (flat)  if |ret(t)| <= tau(t)
+                 -1 (down)  if ret(t) < -tau(t)
+        tau(t) = k * sigma(t)
+
+    sigma(t) is the standard deviation of the h-second returns already known at
+    t, i.e. those that END at or before t (a return starting at s is only known
+    at s + h), over the last ``window_s`` seconds. It needs at least ``known_s``
+    seconds of known returns; before that, and wherever ``ret`` is NaN, the class
+    is missing. Scaling by past volatility keeps "a move" relative to the stock,
+    the horizon and the time of day, and uses nothing from the future.
+
+    A backward window alone lags the intraday pattern of volatility: after the
+    open it still remembers the busiest minutes, and it trails the rise into the
+    close. ``scale``, the seasonal profile s at each row (``seasonal_profile``,
+    estimated on other days), corrects the predictable part of that:
+
+        sigma(t) = std_window(known returns) / sqrt(mean_window(s^2)) * s(t)
+
+    i.e. the backward estimate is divided by the average seasonal level of the
+    returns it was computed from, and multiplied by the level at t.
+
+    ``ret`` is one column of ``horizon_targets`` on a grid of spacing ``dt``
+    seconds that covers a single day, so the rolling window never reaches into
+    another day. Returns ``tau_<h>s_bps`` and ``cls_<h>s`` (nullable Int8),
+    aligned with ``ret``.
+    """
+    lag, window, known = (int(round(x / dt)) for x in (h, window_s, known_s))
+    past = ret.shift(lag)                       # row t: the return from t - h to t
+    sigma = past.rolling(window, min_periods=known).std()
+    if scale is not None:
+        level = (scale ** 2).shift(lag).rolling(window, min_periods=known).mean()
+        sigma = sigma / np.sqrt(level) * scale
+    tau = k * sigma
+    cls = pd.Series(np.sign(ret.values) * (ret.abs().values > tau.values), index=ret.index)
+    cls = cls.where(ret.notna() & tau.notna()).astype("Int8")
+    return pd.DataFrame({f"tau_{h:g}s_bps": tau, f"cls_{h:g}s": cls})
+
+
+def session_bucket(times, bucket_min: float, start=RTH_START) -> np.ndarray:
+    """Slot of the session each clock time falls in: 0 for the first
+    ``bucket_min`` minutes after ``start``, 1 for the next, and so on.
+    ``times`` are raw int64 nanoseconds, like ``clock_grid(...).time``."""
+    ny = to_ny(pd.Series(np.asarray(times, dtype=np.int64)))
+    since = (ny - ny.dt.normalize()).dt.total_seconds() - (start.hour * 3600 + start.minute * 60)
+    return np.floor(since.values / (bucket_min * 60)).astype(int)
+
+
+def seasonal_profile(ret: pd.Series, bucket) -> pd.Series:
+    """Typical size of an h-second move by slot of the session: the root mean
+    square of ``ret`` per ``bucket`` (from ``session_bucket``), indexed by slot.
+
+    Estimate it on train days only. For the labels of a train day itself, leave
+    that day out, so that no day's threshold uses its own later volatility."""
+    return (ret ** 2).groupby(np.asarray(bucket)).mean() ** 0.5

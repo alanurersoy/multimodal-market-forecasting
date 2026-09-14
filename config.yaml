@@ -1,0 +1,44 @@
+# Research settings: CHOICES made during the project.
+#
+# Facts about the data (price scale, tick size, session hours, how executions
+# are recorded) do not belong here: they live in src/lob/data.py, where they
+# are derived from the files and checked against them (notebook 01).
+
+# Chronological split, fixed on 2026-09-13 before any model is fitted.
+# Decisions taken in the notebooks (grid spacing, handling of the open,
+# horizons, targets) use the train days only; the validation and test days are
+# kept for evaluation. Dates are quoted so YAML reads them as plain strings.
+split:
+  train: ["2026-03-16", "2026-03-17", "2026-03-18"]
+  validation: ["2026-03-19"]
+  test: ["2026-03-20"]
+
+# Sampling, decided in notebook 02 on the train days: a one-second clock grid,
+# the same for all three stocks, with rows from 09:35. The first five minutes
+# after the open are dropped: the book rebuilt from the messages is still
+# catching up there, and there are too few rows to learn that regime.
+sampling:
+  dt_s: 1
+  start: "09:35"
+
+# Forecast horizons in seconds, decided in notebook 03 on the train days before
+# any model is fitted. The same for all three stocks; one target column each.
+horizons_s: [10, 60, 300]
+
+# Targets, decided in notebook 04 on the train days before any model is fitted.
+# Regression: the mid-price change over h seconds, in bps. Classification:
+# down / flat / up, with a threshold of k standard deviations of the h-second
+# returns already known at t, measured over the last
+# W = max(sigma_window_min_s, sigma_window_per_h * h) seconds of the same day
+# and corrected by a seasonal profile of volatility in slots of
+# seasonal_bucket_min minutes, estimated on the train days only.
+# A threshold needs at least max(sigma_known_min_s, sigma_known_per_h * h)
+# seconds of known returns; rows before that get no class. Every model is
+# evaluated, per horizon, on the rows that have both targets.
+targets:
+  k: 0.43                    # a normal |z| <= 0.43 has probability 1/3
+  sigma_window_min_s: 1800
+  sigma_window_per_h: 20     # about 20 independent returns per window
+  sigma_known_min_s: 300
+  sigma_known_per_h: 5       # about 5 independent returns at least
+  seasonal_bucket_min: 5     # slots of the intraday volatility profile
