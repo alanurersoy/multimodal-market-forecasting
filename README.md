@@ -77,8 +77,7 @@ Some results are cached under `artifacts/` (not in git): feature rows
 first run of notebook 06 builds the feature rows (about 15 s per AMZN or TSLA
 day). Notebook 08 uses Apple's GPU (MPS) if available.
 
-Notebook outputs are large; to strip them before committing:
-
-```bash
-.venv/bin/jupyter nbconvert --clear-output --inplace notebooks/*.ipynb
-```
+The notebooks are committed with their outputs, so the results can be read on
+GitHub without running anything. Notebooks 08 and 09 train on the GPU, which is
+not bit-for-bit deterministic, so a rerun there can give slightly different
+numbers; the other notebooks reproduce exactly.
