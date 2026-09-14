@@ -1,57 +1,37 @@
-# Research settings: CHOICES made during the project.
-#
-# Facts about the data (price scale, tick size, session hours, how executions
-# are recorded) do not belong here: they live in src/lob/data.py, where they
-# are derived from the files and checked against them (notebook 01).
+# Choices I made during the project. Facts about the data (tick size, price
+# scale, session hours) are in src/lob/data.py instead.
 
-# Chronological split, fixed on 2026-09-13 before any model is fitted.
-# Decisions taken in the notebooks (grid spacing, handling of the open,
-# horizons, targets) use the train days only; the validation and test days are
-# kept for evaluation. Dates are quoted so YAML reads them as plain strings.
-# Model selection uses walk-forward folds over the train and validation days
-# (fit on the first i days, evaluate on the next; lob.dataset.folds), each fold
-# reported on its own; the test day is evaluated once, by a fit on all four.
+# Chronological split, fixed before any model. Model selection uses walk-forward
+# folds over train + validation (lob.dataset.folds).
 split:
   train: ["2026-03-16", "2026-03-17", "2026-03-18"]
   validation: ["2026-03-19"]
   test: ["2026-03-20"]
 
-# Sampling, decided in notebook 02 on the train days: a one-second clock grid,
-# the same for all three stocks, with rows from 09:35. The first five minutes
-# after the open are dropped: the book rebuilt from the messages is still
-# catching up there, and there are too few rows to learn that regime.
+# One-second clock grid, same for all stocks, rows from 09:35 (the rebuilt book
+# needs the first five minutes to catch up). Notebook 02.
 sampling:
   dt_s: 1
   start: "09:35"
 
-# Forecast horizons in seconds, decided in notebook 03 on the train days before
-# any model is fitted. The same for all three stocks; one target column each.
+# Forecast horizons in seconds, same for all stocks. Notebook 03.
 horizons_s: [10, 60, 300]
 
-# Targets, decided in notebook 04 on the train days before any model is fitted.
-# Regression: the mid-price change over h seconds, in bps. Classification:
-# down / flat / up, with a threshold of k standard deviations of the h-second
-# returns already known at t, measured over the last
-# W = max(sigma_window_min_s, sigma_window_per_h * h) seconds of the same day
-# and corrected by a seasonal profile of volatility in slots of
-# seasonal_bucket_min minutes, estimated on the train days only.
-# A threshold needs at least max(sigma_known_min_s, sigma_known_per_h * h)
-# seconds of known returns; rows before that get no class. Every model is
-# evaluated, per horizon, on the rows that have both targets.
+# Targets (notebook 04). Regression: mid-price change in bps. Classification:
+# down / flat / up with threshold k * sigma, where sigma is the std of h-second
+# returns already known at t over W = max(sigma_window_min_s,
+# sigma_window_per_h * h) seconds, corrected by a seasonal profile.
 targets:
-  k: 0.43                    # a normal |z| <= 0.43 has probability 1/3
+  k: 0.43                    # |z| <= 0.43 has probability 1/3 for a normal
   sigma_window_min_s: 1800
   sigma_window_per_h: 20     # about 20 independent returns per window
   sigma_known_min_s: 300
-  sigma_known_per_h: 5       # about 5 independent returns at least
-  seasonal_bucket_min: 5     # slots of the intraday volatility profile
+  sigma_known_per_h: 5       # at least about 5 known returns
+  seasonal_bucket_min: 5     # slot size of the intraday profile, minutes
 
-# Features, decided in notebook 06 on the train days before any model is fitted
-# (definitions in src/lob/features.py). Two sets, both fixed in advance and
-# compared on the walk-forward folds: a core of the best-evidenced features and
-# the full list. Two notionals: the small one, close to the value of a typical
-# aggressive order, is the trading strategy's cost (cost_bps, not a model input);
-# the large one reads the book beyond level 1 (cost_asym_bps, impact_bps).
+# Features (notebook 06). Two sets, both fixed before any model. The small
+# notional gives the strategy's cost (cost_bps); the large one is used for
+# cost_asym_bps and impact_bps.
 features:
   small_notional_usd: 10000
   large_notional_usd: 100000

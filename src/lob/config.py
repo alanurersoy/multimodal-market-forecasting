@@ -1,9 +1,7 @@
-"""Research settings, read from config.yaml at the project root.
+"""Reading and checking config.yaml.
 
-``lob.data`` holds FACTS about the dataset, derived and checked in notebook 01.
-config.yaml holds CHOICES made during the research - the chronological split
-first of all - which is why the two live in different places: a fact is
-re-tested against every file, a choice is simply recorded.
+``lob.data`` holds facts about the dataset; config.yaml holds the choices I
+made during the project (split, sampling, horizons, targets, features).
 """
 from __future__ import annotations
 
@@ -17,8 +15,8 @@ import yaml
 
 @lru_cache(maxsize=None)
 def config_path() -> Path:
-    """Locate config.yaml by walking up from the working directory, like
-    ``lob.data.data_root``. The ``LOB_CONFIG`` environment variable overrides."""
+    """Find config.yaml by walking up from the working directory
+    (``LOB_CONFIG`` overrides it)."""
     env = os.environ.get("LOB_CONFIG")
     if env:
         return Path(env)
@@ -30,7 +28,7 @@ def config_path() -> Path:
 
 
 def load_config() -> dict:
-    """Read config.yaml and check it; raise ValueError if a setting is invalid."""
+    """Read config.yaml and check it (raises ValueError if something is wrong)."""
     config = yaml.safe_load(config_path().read_text())
     _check_split(config["split"])
     _check_sampling(config["sampling"], config["horizons_s"])
@@ -40,16 +38,14 @@ def load_config() -> dict:
 
 
 def sigma_windows(targets: dict, h: float) -> tuple:
-    """The volatility window W and the minimum of known returns, in seconds, for
-    horizon ``h`` (see the targets block of config.yaml)."""
+    """Volatility window W and minimum of known returns, in seconds, for horizon h."""
     window = max(targets["sigma_window_min_s"], targets["sigma_window_per_h"] * h)
     known = max(targets["sigma_known_min_s"], targets["sigma_known_per_h"] * h)
     return window, known
 
 
 def _check_split(split: dict) -> None:
-    # A split must be disjoint and chronological: every train day before every
-    # validation day, and every validation day before every test day.
+    # no day in two parts, and train < validation < test
     days = [d for part in ("train", "validation", "test") for d in split[part]]
     if len(set(days)) != len(days):
         raise ValueError("a day appears in more than one part of the split")
@@ -58,9 +54,8 @@ def _check_split(split: dict) -> None:
 
 
 def _check_sampling(sampling: dict, horizons: list) -> None:
-    # Each horizon becomes one target column on the grid, so horizons must be
-    # distinct, increasing, and no shorter than the grid spacing.
-    dt.time.fromisoformat(sampling["start"])            # raises if not HH:MM
+    # horizons distinct, increasing and not shorter than the grid step
+    dt.time.fromisoformat(sampling["start"])  # raises if not HH:MM
     if sampling["dt_s"] <= 0:
         raise ValueError("dt_s must be positive")
     if len(set(horizons)) != len(horizons) or list(horizons) != sorted(horizons):
@@ -70,7 +65,7 @@ def _check_sampling(sampling: dict, horizons: list) -> None:
 
 
 def _check_features(features: dict) -> None:
-    # Both sets are fixed lists without repeats, and the core is part of the full set.
+    # both sets non-empty without repeats, core inside full, small < large notional
     for name in ("core", "full"):
         if not features[name] or len(set(features[name])) != len(features[name]):
             raise ValueError(f"features.{name} must be a non-empty list without repeats")
@@ -81,8 +76,7 @@ def _check_features(features: dict) -> None:
 
 
 def _check_targets(targets: dict) -> None:
-    # The threshold multiple and every window length must be positive, and a
-    # window can never demand more known returns than it holds.
+    # everything positive, and the minimum of known returns fits in the window
     for key in ("k", "sigma_window_min_s", "sigma_window_per_h", "sigma_known_min_s", "sigma_known_per_h",
                 "seasonal_bucket_min"):
         if targets[key] <= 0:

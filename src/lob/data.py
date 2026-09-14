@@ -1,23 +1,9 @@
-"""Reading the raw LOB files and making sure they can be trusted.
+"""Loading the raw LOB files and checking that they can be trusted.
 
-Everything in this module is about getting from parquet files on disk to a
-DataFrame whose meaning is known and verified. Nothing here interprets the
-market; that belongs in ``lob.transforms``.
-
-The dataset
------------
-For each (symbol, trading day) there are two parquet files with the SAME
-number of rows, joined by row position:
-
-    message_<date>.parquet    the event stream, one row per market event
-    orderbook_<date>.parquet  the state of the book AFTER each of those events
-
-The data contract
------------------
-The constants below are not assumptions. Each was derived from the data in
-notebooks/01_data_understanding.ipynb, and ``check_contract`` re-tests the ones
-that can be tested on every file, so a file that breaks them is caught at load
-time rather than producing wrong features downstream.
+Each (symbol, day) has two parquet files with the same number of rows:
+the message file (one row per event) and the orderbook file (the book after
+each event). The constants below were found in notebook 01, and
+``check_contract`` re-tests them on every file.
 """
 from __future__ import annotations
 
@@ -30,83 +16,53 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-# =============================================================================
-# Data contract
-# =============================================================================
+# --- data contract (see notebook 01) ---
 
 SYMBOLS = ("AMZN", "TSLA", "BRK.B")
 
-# Book depth: read straight off the orderbook schema, 40 columns / 4 fields.
-N_LEVELS = 10
+N_LEVELS = 10  # levels per side in the orderbook file
 
-# Minimum price increment in raw integer units. Derived as the smallest gap
-# between distinct QUOTED prices, identical for all three symbols. Trades are
-# excluded from that derivation on purpose: hidden fills print at half a tick.
+# Smallest gap between quoted prices, in raw units. Trades are left out because
+# hidden fills print at half a tick.
 TICK_UNITS = 10
 
-# Raw integer units -> US dollars. NOT inferable from the files alone. Pinned by
-# combining the 10-unit tick with the one-cent US quoting increment, and
-# cross-checked by all three symbols landing in a plausible price range at
-# once. For returns, imbalance and spreads in bps this value cancels out; it
-# matters for ticks, cents and dollar P&L.
+# Raw units -> dollars. This comes from the 10-unit tick and the one-cent US
+# tick, not from the files. It cancels out in bps.
 PRICE_SCALE = 1_000
 TICK_USD = TICK_UNITS / PRICE_SCALE
 
-# Exchange clock and regular trading hours. Inferred from the activity profile,
-# which steps sharply at exactly 09:30 and 16:00 New York time.
 TZ = "America/New_York"
 RTH_START = dt.time(9, 30)
 RTH_END = dt.time(16, 0)
 
-# Opening and closing auctions ("crosses"). Each prints as ONE hidden Trade row
-# right at a session boundary, orders of magnitude larger than any print in
-# continuous trading (AMZN 2026-03-16: 474,438 and 6,208,057 shares, against a
-# largest non-auction hidden print of 9,055). Identified by time AND size. Only
-# the 2026-03-16 AMZN/TSLA files contain them; the other files have no Trade
-# rows and end before the close.
+# Opening and closing auctions: one very large hidden Trade row right at 09:30
+# or 16:00 (only in the 2026-03-16 AMZN/TSLA files).
 AUCTION_WINDOWS = ((dt.time(9, 30), dt.time(9, 30, 1)), (dt.time(16, 0), dt.time(16, 0, 1)))
 AUCTION_MIN_SIZE = 100_000
 
-# Vocabulary of the message file.
 EVENT_TYPES = ("AddOrder", "OrderDelete", "OrderExecuted", "Trade", "OrderBookFlush")
 DIRECTIONS = ("Buy", "Sell", " ")
 
-# Canonical, symbol-agnostic handling of executions:
-#   * A fill is an OrderExecuted row. It exists for all three symbols, and its
-#     `direction` is the PASSIVE side, so the aggressor is the opposite.
-#   * Visible `Trade` rows mirror those fills and must never be added to volume.
-#   * `Trade` rows whose direction is HIDDEN_DIR are fills against hidden orders,
-#     with no OrderExecuted counterpart.
-#   * `Trade` rows (and the OrderBookFlush row) exist ONLY in the 2026-03-16
-#     files for AMZN and TSLA; the other 13 symbol-days have none. Hidden
-#     liquidity is therefore invisible on those days, and anything built from
-#     Trade rows is not comparable across files.
+# A fill is an OrderExecuted row; its direction is the passive side, so the
+# aggressor is the opposite. Visible Trade rows only mirror these fills. Trade
+# rows with a blank direction are hidden fills. Trade rows exist only in the
+# 2026-03-16 AMZN and TSLA files.
 FILL_EVENT = "OrderExecuted"
 HIDDEN_DIR = " "
 
-# Events whose price is a quote, and therefore must sit on the tick grid.
-QUOTE_EVENTS = ("AddOrder", "OrderDelete", "OrderExecuted")
+QUOTE_EVENTS = ("AddOrder", "OrderDelete", "OrderExecuted")  # prices that must be on the tick grid
 
-# Share of quoted prices that must sit on the tick grid. Not 100%: isolated
-# off-grid orders do occur (one AddOrder/OrderDelete pair per day in AMZN and
-# TSLA) and are an anomaly worth reporting, not a reason to reject a file.
+# Not 100%: there is about one off-grid order pair per day in AMZN and TSLA.
 GRID_TOLERANCE = 0.999
 
 
-# =============================================================================
-# Locating and loading files
-# =============================================================================
+# --- finding and loading files ---
 
 @lru_cache(maxsize=None)
 def data_root() -> Path:
-    """Return the directory that holds the dataset.
-
-    The dataset (864 MB of parquet) is not in version control; it has to be
-    placed at ``data/`` in the project root. Rather than hard-code an absolute
-    path, walk UP from the working directory until a folder named ``data``
-    appears, so notebooks run the same from the project root or from
-    ``notebooks/``. The ``LOB_DATA_ROOT`` environment variable overrides this.
-    """
+    """The ``data/`` folder, found by walking up from the working directory
+    (so notebooks work from the project root or from ``notebooks/``).
+    ``LOB_DATA_ROOT`` overrides it."""
     env = os.environ.get("LOB_DATA_ROOT")
     if env:
         return Path(env)
@@ -118,105 +74,62 @@ def data_root() -> Path:
 
 
 def paths(symbol: str, date: str) -> tuple[Path, Path]:
-    """Return ``(message_file, orderbook_file)`` for one trading day.
-
-    Layout on disk is ``data/<symbol>/<date>/``, with the date repeated in both
-    file names. Nothing is read here.
-    """
+    """``(message_file, orderbook_file)`` for one day, from ``data/<symbol>/<date>/``."""
     folder = data_root() / symbol / date
     return folder / f"message_{date}.parquet", folder / f"orderbook_{date}.parquet"
 
 
 def dates_for(symbol: str) -> list[str]:
-    """List the trading days available for one symbol, oldest first."""
+    """Trading days available for one symbol, oldest first."""
     return sorted(p.name for p in (data_root() / symbol).iterdir() if p.is_dir())
 
 
 def load_messages(symbol: str, date: str, columns: list[str] | None = None) -> pd.DataFrame:
-    """Read the EVENT STREAM for one trading day.
-
-    Returns one row per market event, in time order, with columns
-    ``time, event_type, order_id, size, price, direction``.
-
-    Parquet is columnar: each column is stored separately on disk, so passing
-    ``columns`` reads only those bytes. On a 7.7-million-row file, asking for
-    two columns out of six is several times faster.
-    """
+    """The message file of one day: ``time, event_type, order_id, size, price,
+    direction``. Pass ``columns`` to read only some of them (much faster)."""
     return pq.read_table(paths(symbol, date)[0], columns=columns).to_pandas()
 
 
 def load_book(symbol: str, date: str, levels: int = N_LEVELS) -> pd.DataFrame:
-    """Read the BOOK STATE for one trading day.
-
-    Returns the SAME rows as ``load_messages``, in the same order; row i is the
-    state of the book after message i was applied. Four columns per level:
-
-        sell{i}   price of the i-th best ask
-        vsell{i}  shares queued at that ask      (v = volume)
-        buy{i}    price of the i-th best bid
-        vbuy{i}   shares queued at that bid
-
-    ``levels`` limits how many levels are read. Most work needs only level 1
-    (the touch): ``levels=1`` reads 4 columns instead of 40.
-    """
+    """The orderbook file of one day, same rows as the messages (row i is the
+    book after message i). Columns per level: ``sell{i}, vsell{i}, buy{i},
+    vbuy{i}`` (price and size of the i-th ask and bid)."""
     cols = [f"{s}{i}" for i in range(1, levels + 1) for s in ("sell", "vsell", "buy", "vbuy")]
     return pq.read_table(paths(symbol, date)[1], columns=cols).to_pandas()
 
 
-# =============================================================================
-# Time
-# =============================================================================
+# --- time ---
 
 def to_ny(ns: pd.Series) -> pd.Series:
-    """Convert raw ``time`` values to New York timestamps.
-
-    Raw values are int64 nanoseconds since 1970-01-01 UTC. Session boundaries,
-    auctions and daylight-saving shifts only make sense in exchange local time,
-    so convert once, here, and nothing downstream has to think about it.
-    """
+    """Raw nanoseconds (UTC) -> New York timestamps."""
     return pd.to_datetime(ns, unit="ns", utc=True).dt.tz_convert(TZ)
 
 
 def rth_mask(ts: pd.Series) -> pd.Series:
-    """True for timestamps inside regular trading hours, 09:30 to 16:00 NY.
-
-    Half-open on purpose: 16:00:00 itself belongs to the closing auction, a
-    batch mechanism that is not continuous trading.
-    """
+    """True inside regular trading hours, 09:30 <= t < 16:00 (16:00 is the auction)."""
     t = ts.dt.time
     return (t >= RTH_START) & (t < RTH_END)
 
 
-# =============================================================================
-# Validation
-# =============================================================================
+# --- checks ---
 
 class ContractViolation(ValueError):
     """Raised when a file breaks the data contract."""
 
 
 def check_contract(msg: pd.DataFrame, book: pd.DataFrame) -> pd.Series:
-    """Test the data contract on one trading day; return one bool per check.
-
-    These are the cheap checks, meant to run on EVERY file. The expensive,
-    one-off research evidence (duplicate analysis, alignment test, event
-    taxonomy) lives in notebook 01.
-
-    ``book`` may be loaded with any number of levels; only level 1 is used.
-    """
+    """Quick checks of the data contract on one day, one True/False per check.
+    Only level 1 of ``book`` is used."""
     time = msg.time.values
     et, dirn, size, price = msg.event_type, msg.direction, msg["size"], msg.price
 
-    # Level 1, on rows where both sides of the book exist.
     b1, s1 = book.buy1.values, book.sell1.values
     two_sided = (b1 > 0) & (s1 > 0)
 
     quoted = price[et.isin(QUOTE_EVENTS) & (price > 0)]
 
-    # Triplet: every visible Trade at i is followed by OrderExecuted at i+1 and
-    # OrderDelete at i+2, all at the same instant, same size; the executed and
-    # deleted order is the same one, and its side is opposite to the Trade's.
-    # Passes trivially in files with no Trade rows (13 of the 15).
+    # a visible Trade is followed by OrderExecuted and OrderDelete of the same
+    # order, same time and size (no Trade rows in 13 of 15 files)
     nx, nx2 = msg.shift(-1), msg.shift(-2)
     visible_trade = (et == "Trade") & (dirn != HIDDEN_DIR)
     triplet_ok = (
@@ -225,7 +138,7 @@ def check_contract(msg: pd.DataFrame, book: pd.DataFrame) -> pd.Series:
         & (nx["size"] == size) & (nx2["size"] == size)
         & (nx.order_id == nx2.order_id) & (nx.direction != dirn)
     )
-    # Every fill is immediately removed from the book by its own OrderDelete.
+    # every fill is followed by its own OrderDelete
     fill = et == FILL_EVENT
     delete_ok = (nx.event_type == "OrderDelete") & (nx.order_id == msg.order_id) & (nx["size"] == size)
 
@@ -244,7 +157,7 @@ def check_contract(msg: pd.DataFrame, book: pd.DataFrame) -> pd.Series:
 
 
 def verify_contract(msg: pd.DataFrame, book: pd.DataFrame, label: str = "") -> None:
-    """Raise ``ContractViolation`` naming every failed check, or return quietly."""
+    """Raise ``ContractViolation`` listing the failed checks, if any."""
     result = check_contract(msg, book)
     failed = list(result.index[~result.values])
     if failed:
@@ -252,13 +165,8 @@ def verify_contract(msg: pd.DataFrame, book: pd.DataFrame, label: str = "") -> N
 
 
 def quality_report(msg: pd.DataFrame, book: pd.DataFrame) -> pd.Series:
-    """Count the rows behind every data-quality concern. Zero means clean.
-
-    Nothing is fixed or dropped here; this only measures. Some of these
-    "problems" turn out to be real market behaviour (the exact duplicate rows
-    are genuine fills, see notebook 01), so deciding what to do is a separate,
-    deliberate step.
-    """
+    """Counts of rows behind each possible data problem (0 = clean). Nothing is
+    dropped here; some of these turn out to be real market behaviour."""
     b1, s1 = book.buy1.values, book.sell1.values
     two_sided = (b1 > 0) & (s1 > 0)
     spread = s1 - b1
@@ -284,17 +192,11 @@ def quality_report(msg: pd.DataFrame, book: pd.DataFrame) -> pd.Series:
     })
 
 
-# =============================================================================
-# Inspection helpers (for reading data by eye in notebooks)
-# =============================================================================
+# --- helpers for looking at the data in notebooks ---
 
 def window(msg: pd.DataFrame, book: pd.DataFrame, i: int, k: int = 6, levels: int = 3) -> pd.DataFrame:
-    """Rows ``i-k .. i+k`` of the event stream, side by side with the book state.
-
-    Each output row shows one event and the book as it stood right after it.
-    Asks are ordered outside-in and bids inside-out, so the two best prices sit
-    next to each other with the spread between them.
-    """
+    """Events ``i-k .. i+k`` next to the book after each of them (asks on the
+    left, bids on the right, best prices in the middle)."""
     lo, hi = max(i - k, 0), i + k
     ask_cols = [c for j in range(levels, 0, -1) for c in (f"sell{j}", f"vsell{j}")]
     bid_cols = [c for j in range(1, levels + 1) for c in (f"buy{j}", f"vbuy{j}")]
@@ -302,12 +204,7 @@ def window(msg: pd.DataFrame, book: pd.DataFrame, i: int, k: int = 6, levels: in
 
 
 def book_ladder(book: pd.DataFrame, i: int, levels: int = N_LEVELS) -> pd.DataFrame:
-    """One row of the book file reshaped into a depth ladder, one row per level.
-
-    The file interleaves the two sides (sell1, vsell1, buy1, vbuy1, sell2, ...).
-    This puts bids and asks in their own columns. A level is a RANK, not a
-    fixed price: which price is "level 2" changes constantly.
-    """
+    """One book row as a ladder: one row per level, bids and asks side by side."""
     r = range(1, levels + 1)
     return pd.DataFrame({
         "level": list(r),
@@ -319,13 +216,9 @@ def book_ladder(book: pd.DataFrame, i: int, levels: int = N_LEVELS) -> pd.DataFr
 
 
 def column_inventory(df: pd.DataFrame, sample_row: int = 100, nunique: bool = True) -> pd.DataFrame:
-    """Summarise every column of ``df`` as one row: type, cardinality, nulls,
-    zeros, range and an example value.
-
-    Transposed so that a 40-column file stays readable. Zeros are counted
-    separately from nulls because in this dataset a zero is a deliberate signal
-    (an empty book level, an unpriced order), not missing data.
-    """
+    """One summary row per column: type, unique values, nulls, zeros, range and
+    an example. Zeros are counted apart because here a zero usually means
+    something (an empty level), not missing data."""
     numeric = df.select_dtypes("number")
     inv = pd.DataFrame({
         "dtype": df.dtypes.astype(str),

@@ -1,46 +1,33 @@
 # Multi-Modal Market Forecasting
 
-Research assignment: forecasting short-horizon price movement from
-high-frequency limit order book (LOB) data.
+My solution to the research assignment: forecasting short-horizon price moves
+of AMZN, TSLA and BRK.B from limit order book (LOB) data, 16–20 March 2026.
 
 ## Layout
 
 ```
-data/                 raw parquet, NOT in version control (see below)
-config.yaml           research settings: the chronological split, sampling, horizons, targets
+data/                 raw parquet files, not in git (see below)
+config.yaml           my choices: split, sampling, horizons, targets, features
 src/lob/
-  data.py             loading, time handling, the data contract and its checks
-  config.py           reads and checks config.yaml
-  stats.py            statistics for autocorrelated series (Bartlett bands)
-  features.py         model inputs at every grid row, and their scaling
+  data.py             loading the files and checking the data contract
+  config.py           reading and checking config.yaml
+  transforms.py       top of book, fills, the rebuilt book, clock grid, targets
+  stats.py            statistics for autocorrelated series
+  features.py         features at every grid row and their scaling
   dataset.py          walk-forward folds: features, targets and scaling per fold
-  models.py           baselines, linear models and XGBoost, fitted fold by fold
-  sequence.py         a shallow DeepLOB on the raw ten-level book (PyTorch)
-  metrics.py          metrics with moving-block bootstrap intervals
-  transforms.py       top of book, fills (auction prints flagged), market moments,
-                      the book rebuilt from messages
-notebooks/
-  01_data_understanding.ipynb
-  02_time_representation.ipynb
-  03_horizons.ipynb
-  04_targets.ipynb
-  05_predictability.ipynb
-  06_features_and_protocol.ipynb
-  07_baselines_and_classical_models.ipynb
-  08_sequence_model.ipynb
-report/
-  report.tex          the report (draft; compile with pdfLaTeX, e.g. on Overleaf)
+  models.py           baselines, linear models and XGBoost
+  sequence.py         a shallow DeepLOB (PyTorch)
+  metrics.py          metrics with block-bootstrap intervals
+  strategy.py         the trading rule
+notebooks/            01–12, one step of the project each (table below)
 pyproject.toml        makes src/lob importable as `lob`
 ```
 
-Code is split by *why it changes*: `lob.data` changes only if the data format
-changes; `lob.transforms` grows as the research moves on. Notebooks hold the
-evidence and reasoning; reusable code lives in the package.
+The notebooks show the analysis and the decisions; reusable code is in `lob`.
 
 ## Data
 
-The dataset (864 MB of parquet) is not in version control. Place it at `data/`
-in the project root:
+The dataset (864 MB) is not in git. Put it in `data/` at the project root:
 
 ```
 data/
@@ -49,55 +36,48 @@ data/
 └── BRK.B/...
 ```
 
-`lob.data.data_root()` finds it by walking up from the working directory, so
-notebooks run from the project root or from `notebooks/`. Set `LOB_DATA_ROOT`
-if the data lives elsewhere.
+`lob.data.data_root()` finds it from the project root or from `notebooks/`.
+Set `LOB_DATA_ROOT` if it is somewhere else.
 
 ## Setup
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install numpy pandas pyarrow matplotlib jupyterlab scikit-learn xgboost
+.venv/bin/pip install numpy pandas pyarrow matplotlib jupyterlab nbconvert scikit-learn xgboost torch
 .venv/bin/pip install -e .
 .venv/bin/jupyter lab
 ```
 
-On macOS, XGBoost needs the OpenMP runtime: `brew install libomp`. Without
-Homebrew, scikit-learn's own copy can be used by starting Jupyter as
+On macOS XGBoost needs OpenMP: `brew install libomp`. Without Homebrew you can
+use scikit-learn's copy by starting Jupyter like this:
 
 ```bash
 DYLD_FALLBACK_LIBRARY_PATH="$PWD/.venv/lib/python3.9/site-packages/sklearn/.dylibs" .venv/bin/jupyter lab
 ```
 
-## The data contract
-
-`lob.data` defines the facts established about the dataset (price scale, tick
-size, session hours, how executions are recorded) together with
-`check_contract()`, which re-tests them on any file. These are facts derived
-from the data in notebook 01, not settings; see that notebook for the evidence.
-
 ## Notebooks
 
-| Notebook | Stage |
+| Notebook | What it does |
 |---|---|
-| `notebooks/01_data_understanding.ipynb` | Data structure, semantics, quality, cross-symbol comparison |
-| `notebooks/02_time_representation.ipynb` | Choosing a time representation: activity profile, clock-grid cost, event clocks, volatility homogeneity, the open |
-| `notebooks/03_horizons.ipynb` | Choosing the forecast horizons: move size against spread, zero targets, independent observations, message intensity, autocorrelation, signal decay |
-| `notebooks/04_targets.ipynb` | Defining the targets: regression and volatility-scaled classification (recent level with a seasonal correction), their distributions across stocks and horizons, the evaluation rows |
-| `notebooks/05_predictability.ipynb` | Exploring predictability: direction and size of the move against spread, depth, imbalance, order flow, activity, volatility and the recent move |
-| `notebooks/06_features_and_protocol.ipynb` | Features (the book rebuilt to ten levels, evidence, failed candidates, overlap, truncation test) and the evaluation protocol (walk-forward folds, leakage audit, scaling) |
-| `notebooks/07_baselines_and_classical_models.ipynb` | Baselines (zero, ZeroR, persistence) and classical models (ridge / logistic, XGBoost; per stock and pooled; core and full features) on the walk-forward folds, with paired block-bootstrap comparisons |
-| `notebooks/08_sequence_model.ipynb` | A shallow DeepLOB on the raw ten-level book (multi-resolution history, multi-task heads, one pooled network per seed), against the baselines and the classical models |
+| `01_data_understanding` | File structure, event types, data quality, the three stocks compared |
+| `02_time_representation` | Clock time vs event time; why a one-second grid from 09:35 |
+| `03_horizons` | Choosing 10, 60 and 300 seconds |
+| `04_targets` | Regression and three-class targets, and their distributions |
+| `05_predictability` | Is there anything to predict? Size vs direction |
+| `06_features_and_protocol` | The features, a leakage (truncation) test and the walk-forward protocol |
+| `07_baselines_and_classical_models` | Baselines, linear models and XGBoost on the folds |
+| `08_sequence_model` | A shallow DeepLOB on the raw book |
+| `09_test_day` | The chosen models evaluated once on 20 March |
+| `10_trading_strategy` | A cost-aware trading rule and a perfect-foresight oracle |
+| `11_stress_test` | Latency, market regime and feature ablation |
+| `12_summary` | All models and metrics in one place, and the key decisions |
 
-Feature rows are cached under `artifacts/rows/` (not in version control); the
-first run of notebook 06 builds them, about 15 seconds per AMZN or TSLA day.
-Notebooks 07 and 08 write the forecasts of each fold to `artifacts/forecasts/`;
-notebook 08 caches the ten-level book at every second under `artifacts/book/`
-and trains on Apple's GPU (MPS) when present (`pip install torch`).
+Some results are cached under `artifacts/` (not in git): feature rows
+(`rows/`), the ten-level book (`book/`) and the forecasts (`forecasts/`). The
+first run of notebook 06 builds the feature rows (about 15 s per AMZN or TSLA
+day). Notebook 08 uses Apple's GPU (MPS) if available.
 
-## Notes on committing
-
-Notebook outputs are large. Strip them before committing:
+Notebook outputs are large; to strip them before committing:
 
 ```bash
 .venv/bin/jupyter nbconvert --clear-output --inplace notebooks/*.ipynb

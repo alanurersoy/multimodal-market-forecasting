@@ -1,37 +1,15 @@
-"""A shallow DeepLOB: a sequence model on the raw ten-level book (notebook 08).
+"""A shallow DeepLOB on the raw ten-level book (notebook 08).
 
-    day_book                the ten book levels at every grid row of one day, in
-                            model units, cached under artifacts/book
-    fold_inputs             what one fold needs: per stock and day the scaled book
-                            and flow channels, and the fit and evaluation rows with
-                            their targets
-    ShallowDeepLOB          the network
-    forecast_fold_sequence  one pooled model per seed, trained on the fit rows of
-                            all stocks, early-stopped on the inner check; forecasts
-                            in the format of ``lob.models.forecast_fold``
+Input of a row at time t is 85 steps of history: the last 60 s at one-second
+steps and the 25 ten-second steps before that (t - 300 .. t - 60). Each step
+has the ten levels (distance of bid and ask from the mid in bps, and
+log(1 + shares)) and the order flow (OFI and price change of that step). The
+stock and the expected volatility at t go into the head.
 
-Input of a row at time t, two stretches of history ending at t:
-    fine    the last 60 s, one step per second (t - 59 .. t): the book at each
-            second and the flow of that second (OFI and mid-price change over 1 s)
-    coarse  the 25 ten-second steps before (t - 300 .. t - 60): the book at each
-            step and the flow of its ten seconds (OFI and change over 10 s)
-Together the flows cover (t - 310, t] without a gap. Each step carries 40 book
-numbers (for each level: distance of the bid and of the ask from the mid in
-bps, and log(1 + shares) at each) and three flow numbers (OFI, price change,
-and a flag for the fine steps). The stock and the expected volatility at t
-(``tod_vol``) enter at the head.
-
-The network follows DeepLOB (Zhang, Zohren and Roberts, 2019) in shape, not in
-size: convolutions first combine the four numbers of a level, then neighbouring
-levels, then all ten levels into one vector per step; a recurrent layer (GRU,
-where DeepLOB has an LSTM) reads the steps; there is no inception module. It has
-about 14,000 parameters, against about 140,000 for DeepLOB, because five days
-hold far fewer independent observations than DeepLOB's training sets.
-
-Heads: one regression output per horizon (z = y / sigma, as in ``lob.models``)
-and three class logits per horizon. The class logits start at the log class
-shares of the fit rows (ZeroR), as the trees do. Loss: Huber on z (delta 1)
-plus cross-entropy, over the horizons whose targets exist at the row.
+The network has DeepLOB's shape (Zhang, Zohren and Roberts, 2019) but is much
+smaller (about 14,000 parameters): convolutions over the levels, a GRU over the
+steps, and one head for all horizons and both tasks. Loss: Huber on z plus
+cross-entropy. The class outputs start at ZeroR's class shares.
 """
 from __future__ import annotations
 
@@ -46,22 +24,18 @@ from .models import CLASSES, inner_split
 from .transforms import book_depth, clock_grid
 
 LEVELS = 10
-FINE = np.arange(-59, 1)                 # offsets in rows (seconds at dt = 1)
-COARSE = np.arange(-300, -59, 10)        # -300, -290, ..., -60
+FINE = np.arange(-59, 1)  # offsets in rows (= seconds)
+COARSE = np.arange(-300, -59, 10)  # -300, -290, ..., -60
 FLOWS = ["ofi_1s", "past_ret_1s", "ofi_10s", "past_ret_10s"]
-# Training settings. The learning rate and the check interval were chosen among
-# three settings fixed in advance, on the inner check of the fit days of folds 2
-# and 3 only (notebook 08): with 1e-3 and a check every third of a pass, the
-# check loss was lowest after the first check and rose after it.
+# setting B of notebook 08, picked on the inner check of folds 2 and 3
 TRAIN = {"width": 16, "hidden": 32, "batch": 256, "lr": 3e-4, "weight_decay": 1e-4,
          "max_epochs": 60, "patience": 5, "epoch_share": 0.1, "dropout": 0.0}
 
 
 def day_book(sym: str, date: str, config: dict) -> np.ndarray:
-    """The ten levels at every grid row of one day: array (rows, 10, 4) with,
-    per level, [bid distance from the mid (bps), log(1 + bid shares), ask
-    distance (bps), log(1 + ask shares)]. Prices from the file, sizes rebuilt
-    from the messages (``book_depth``); an empty level is NaN. Cached."""
+    """The ten levels at every grid row of one day, shape (rows, 10, 4): bid
+    distance (bps), log(1 + bid shares), ask distance (bps), log(1 + ask
+    shares). Empty levels are NaN. Cached under artifacts/book."""
     dt_s = config["sampling"]["dt_s"]
     path = config_path().parent / "artifacts" / "book" / f"{sym}_{date}_dt{dt_s}.npy"
     if path.exists():
@@ -82,17 +56,13 @@ def day_book(sym: str, date: str, config: dict) -> np.ndarray:
 
 
 def fold_inputs(fold: dict, config: dict, symbols) -> dict:
-    """Everything one fold needs, all scaled with statistics of its fit days.
+    """Everything one fold needs, scaled with the fit days only.
 
-    Returns a dict with
-        book, flow   arrays over all grid rows of all stocks and days of the fold,
-                     stacked: (N, 10, 4) and (N, 4)
-        rows         the fit and evaluation rows (from 09:35, at least one
-                     target), with ``pos``, their position in the stacked
-                     arrays, ``sym_id``, the scaled ``tod_vol``, and the targets
-    The book is scaled per stock, channel and level by the median and the
-    interquartile range of the fit days, clipped to +-5; an empty level is 0.
-    The flow channels get the scaling of notebook 06 (``fit_scaling``)."""
+    Returns ``book`` (N, 10, 4) and ``flow`` (N, 4) for all grid rows of all
+    stocks and days stacked together, and ``rows`` (the fit and evaluation rows
+    with their position ``pos`` in those arrays, ``sym_id``, ``tod_vol`` and
+    targets). The book is scaled by the median and IQR of the fit days and
+    clipped to +-5; the flows use the scaling of notebook 06."""
     horizons = config["horizons_s"]
     full = config["features"]["full"]
     days = list(fold["fit"]) + list(fold["evaluate"])
@@ -125,15 +95,14 @@ def _torch():
 
 
 def default_device() -> str:
-    """Apple's GPU (MPS) when present, about twenty times faster here than the
-    CPU; its kernels are not bit-for-bit deterministic, so runs with the same
-    seed can differ slightly."""
+    """Apple's GPU (MPS) if available, else CPU. MPS is not fully deterministic,
+    so the same seed can give slightly different results."""
     torch = _torch()
     return "mps" if torch.backends.mps.is_available() else "cpu"
 
 
 def build_network(n_symbols: int, horizons: int, width: int, hidden: int, dropout: float = 0.0):
-    """The shallow DeepLOB (see the module docstring)."""
+    """The shallow DeepLOB network."""
     torch = _torch()
     nn = torch.nn
 
@@ -141,9 +110,9 @@ def build_network(n_symbols: int, horizons: int, width: int, hidden: int, dropou
         def __init__(self):
             super().__init__()
             act = lambda: nn.LeakyReLU(0.01)
-            self.level = nn.Sequential(nn.Conv1d(4, width, 1), act(),                 # the four numbers of a level
+            self.level = nn.Sequential(nn.Conv1d(4, width, 1), act(),  # the four numbers of each level
                                        nn.Conv1d(width, width, 3, padding=1), act())  # neighbouring levels
-            self.across = nn.Sequential(nn.Conv1d(width, hidden, LEVELS), act())      # all ten levels
+            self.across = nn.Sequential(nn.Conv1d(width, hidden, LEVELS), act())  # all ten levels
             self.gru = nn.GRU(hidden + 3, hidden, batch_first=True)
             self.symbol = nn.Embedding(n_symbols, 4)
             self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden + 5, hidden), act())
@@ -163,7 +132,7 @@ def build_network(n_symbols: int, horizons: int, width: int, hidden: int, dropou
 
 
 def _batch(inputs: dict, idx: np.ndarray, horizons, k: float, device: str = "cpu"):
-    # Inputs and targets of rows `idx` of inputs["rows"], as tensors on `device`.
+    # inputs and targets of the rows `idx` as tensors
     torch = _torch()
     rows = inputs["rows"]
     pos = rows.pos.values[idx]
@@ -191,17 +160,18 @@ def _loss(reg, logits, z, c, mask):
 
 def train_network(inputs: dict, fit_idx, check_idx, horizons, k: float, n_symbols: int, seed: int,
                   settings: dict = TRAIN, device: str = "cpu", log=None):
-    """Train on the rows ``fit_idx``, stop early on the loss over ``check_idx``.
-    Each epoch sees a random ``epoch_share`` of the fit rows (neighbouring rows
-    are nearly the same, so a full pass adds little). Returns the network at its
-    best epoch, the check loss after each epoch, and the check loss before any
-    training (the network then forecasts z = 0 and ZeroR's class shares)."""
+    """Train on ``fit_idx`` with early stopping on the loss over ``check_idx``.
+    Each epoch uses a random ``epoch_share`` of the fit rows, since neighbouring
+    rows are almost the same.
+
+    Returns (network at its best epoch, check loss per epoch, check loss before
+    training, i.e. of the baselines)."""
     torch = _torch()
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     net = build_network(n_symbols, len(horizons), settings["width"], settings["hidden"], settings["dropout"])
     rows = inputs["rows"]
-    with torch.no_grad():                                      # classes start at ZeroR
+    with torch.no_grad():  # start the classes at ZeroR
         shares = [np.bincount((rows[f"cls_{h}s"].values[fit_idx][rows[f"eval_{h}s"].values[fit_idx]] + 1)
                               .astype(int), minlength=3) for h in horizons]
         net.cls.bias.copy_(torch.as_tensor(np.log(np.concatenate(shares) / np.repeat([s.sum() for s in shares], 3)),
@@ -250,8 +220,7 @@ def train_network(inputs: dict, fit_idx, check_idx, horizons, k: float, n_symbol
 
 
 def predict(net, inputs: dict, idx, horizons, k: float, device: str = "cpu") -> tuple:
-    """Regression forecasts (bps) and class probabilities for rows ``idx``:
-    arrays (n, horizons) and (n, horizons, 3)."""
+    """Regression forecasts (bps) and class probabilities for the rows ``idx``."""
     torch = _torch()
     rows = inputs["rows"]
     net.eval()
@@ -268,11 +237,11 @@ def predict(net, inputs: dict, idx, horizons, k: float, device: str = "cpu") -> 
 
 def forecast_fold_sequence(fold: dict, config: dict, symbols, seeds=(0, 1, 2), device: str = None,
                            settings: dict = TRAIN, log=None) -> tuple:
-    """Train one pooled network per seed on the fold's fit rows and forecast its
-    evaluation rows. The inner check is ``lob.models.inner_split`` with the
-    longest horizon's purge. Forecasts: the average over seeds ("deeplob"), and
-    each seed alone ("deeplob s<seed>"), in the format of
-    ``lob.models.forecast_fold``. Returns (forecasts, training log)."""
+    """Trains one pooled network per seed on a fold and forecasts its evaluation
+    rows. The forecast "deeplob" is the average of the seeds; each seed is also
+    kept ("deeplob s<seed>"). Same output format as ``lob.models.forecast_fold``.
+
+    Returns (forecasts, training log)."""
     horizons, k = config["horizons_s"], config["targets"]["k"]
     device = device or default_device()
     inputs = fold_inputs(fold, config, symbols)
