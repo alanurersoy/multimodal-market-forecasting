@@ -8,6 +8,9 @@
 # Decisions taken in the notebooks (grid spacing, handling of the open,
 # horizons, targets) use the train days only; the validation and test days are
 # kept for evaluation. Dates are quoted so YAML reads them as plain strings.
+# Model selection uses walk-forward folds over the train and validation days
+# (fit on the first i days, evaluate on the next; lob.dataset.folds), each fold
+# reported on its own; the test day is evaluated once, by a fit on all four.
 split:
   train: ["2026-03-16", "2026-03-17", "2026-03-18"]
   validation: ["2026-03-19"]
@@ -42,3 +45,20 @@ targets:
   sigma_known_min_s: 300
   sigma_known_per_h: 5       # about 5 independent returns at least
   seasonal_bucket_min: 5     # slots of the intraday volatility profile
+
+# Features, decided in notebook 06 on the train days before any model is fitted
+# (definitions in src/lob/features.py). Two sets, both fixed in advance and
+# compared on the walk-forward folds: a core of the best-evidenced features and
+# the full list. Two notionals: the small one, close to the value of a typical
+# aggressive order, is the trading strategy's cost (cost_bps, not a model input);
+# the large one reads the book beyond level 1 (cost_asym_bps, impact_bps).
+features:
+  small_notional_usd: 10000
+  large_notional_usd: 100000
+  core: [past_ret_60s, past_ret_300s, ofi_10s, tflow_60s, imb_L5, imb_L10,
+         cost_asym_bps, rv_300s, moments_10s, tod_vol]
+  full: [past_ret_1s, past_ret_10s, past_ret_60s, past_ret_300s,
+         ofi_1s, ofi_10s, ofi_60s, tflow_10s, tflow_60s,
+         imb_L1, imb_L5, imb_L10, cost_asym_bps,
+         rv_10s, rv_60s, rv_300s, moments_10s, moments_60s, trades_10s, trades_60s,
+         spread_bps, impact_bps, minutes, tod_vol]

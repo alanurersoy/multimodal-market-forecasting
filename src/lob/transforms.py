@@ -6,6 +6,7 @@
     build_fills           every execution, with who initiated it
     classify_moments      events grouped by timestamp into market "moments"
     rebuild_top_of_book   the best bid/ask rebuilt from the messages alone
+    book_depth            ten levels at chosen rows: file prices, sizes rebuilt from messages
     state_rows            the book row that describes the market at given clock times
     clock_grid            snapshot positions for a fixed clock grid (calendar time)
     horizon_targets       clock-time targets: mid-price change over h seconds, in bps
@@ -23,7 +24,7 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 
-from .data import (AUCTION_MIN_SIZE, AUCTION_WINDOWS, FILL_EVENT, HIDDEN_DIR, PRICE_SCALE,
+from .data import (AUCTION_MIN_SIZE, AUCTION_WINDOWS, FILL_EVENT, HIDDEN_DIR, N_LEVELS, PRICE_SCALE,
                    RTH_END, RTH_START, TZ, to_ny)
 
 
@@ -300,6 +301,80 @@ def rebuild_top_of_book(msg: pd.DataFrame) -> pd.DataFrame:
 
     return pd.DataFrame({"bid": bid, "bid_sz": bid_sz, "ask": ask, "ask_sz": ask_sz,
                          "unknown_order": unknown}, index=msg.index)
+
+
+def book_depth(msg: pd.DataFrame, book: pd.DataFrame, rows, levels: int = N_LEVELS) -> pd.DataFrame:
+    """The first ``levels`` levels of the book at chosen rows: prices from the
+    orderbook file, sizes from the book rebuilt from the messages.
+
+    Why the mix (notebook 01, section 8): the file's prices agree with the
+    messages, its sizes do not. It often subtracts a fill twice, so it shows less
+    depth than the messages imply. Here every message is replayed with the rules
+    of ``rebuild_top_of_book`` (AddOrder adds, OrderDelete removes,
+    OrderBookFlush empties) and, at each chosen row, the rebuilt size is read at
+    each of the file's level prices.
+
+    ``rows`` are message rows in non-decreasing order, typically
+    ``clock_grid(...).state_row``: the last row of a moment, so the book is
+    complete for that nanosecond. A row of -1 (before the first message) gives
+    NaN, and so does a level the file shows as empty (price 0).
+
+    Returns one row per entry of ``rows``, prices in raw units like the file:
+        bid_px_<i>, bid_sz_<i>, ask_px_<i>, ask_sz_<i>   i = 1 .. levels
+        file_bid_sz_<i>, file_ask_sz_<i>                 the file's own sizes
+
+    Limitation: on the 13 files that start at 09:30 with a book already built,
+    orders resting at that moment were never announced by an AddOrder. They are
+    missing from the rebuilt sizes until they are cancelled or filled, which near
+    the touch takes minutes but far from it can take hours.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    if np.any(np.diff(rows) < 0):
+        raise ValueError("rows must be in non-decreasing order")
+    et, oid, size = msg.event_type.values, msg.order_id.values, msg["size"].values
+    price, side = msg.price.values, msg.direction.values
+    cols = lambda kind: [f"{kind}{i}" for i in range(1, levels + 1)]
+    fbp, fap = book[cols("buy")].values, book[cols("sell")].values
+    fbs, fas = book[cols("vbuy")].values, book[cols("vsell")].values
+
+    n = len(rows)
+    out = {name: np.full((n, levels), np.nan) for name in
+           ("bid_px", "bid_sz", "ask_px", "ask_sz", "file_bid_sz", "file_ask_sz")}
+    orders = {}                                   # order_id -> [side, price, remaining]
+    bids, asks = defaultdict(int), defaultdict(int)
+    j = int(np.searchsorted(rows, 0))             # rows of -1 stay NaN
+    last = rows[-1] if n else -1
+    for i in range(last + 1):
+        e = et[i]
+        if e == "AddOrder":
+            orders[oid[i]] = [side[i], price[i], size[i]]
+            (bids if side[i] == "Buy" else asks)[price[i]] += size[i]
+        elif e == "OrderDelete":
+            o = orders.get(oid[i])
+            if o is not None:
+                o[2] -= size[i]
+                (bids if o[0] == "Buy" else asks)[o[1]] -= size[i]
+                if o[2] <= 0:
+                    del orders[oid[i]]
+        elif e == "OrderBookFlush":
+            orders.clear(); bids.clear(); asks.clear()
+        while j < n and rows[j] == i:
+            bp, ap = fbp[i], fap[i]
+            out["bid_px"][j], out["ask_px"][j] = bp, ap
+            out["bid_sz"][j] = [bids.get(p, 0) for p in bp]
+            out["ask_sz"][j] = [asks.get(p, 0) for p in ap]
+            out["file_bid_sz"][j], out["file_ask_sz"][j] = fbs[i], fas[i]
+            for s_, p_ in (("bid", bp), ("ask", ap)):
+                empty = p_ == 0
+                for name in (f"{s_}_px", f"{s_}_sz", f"file_{s_}_sz"):
+                    out[name][j][empty] = np.nan
+            j += 1
+
+    frame = {}
+    for name, values in out.items():
+        for k in range(levels):
+            frame[f"{name}_{k + 1}"] = values[:, k]
+    return pd.DataFrame(frame)
 
 
 def state_rows(msg: pd.DataFrame, times) -> np.ndarray:

@@ -11,6 +11,8 @@ across the notebooks.
     mutual_information   dependence between two integer-coded series, in bits
     day_shift            a within-day rotation in time: the null for a statistic
                          between two autocorrelated series
+    block_sums           moving-block bootstrap of column sums: intervals for
+                         metrics of overlapping rows
 """
 from __future__ import annotations
 
@@ -95,4 +97,26 @@ def day_shift(day, min_shift: int, rng) -> np.ndarray:
     for d in pd.unique(day):
         sel = np.flatnonzero(day == d)
         out[sel] = np.roll(sel, rng.integers(min_shift, len(sel) - min_shift))
+    return out
+
+
+def block_sums(parts, block: int, n_boot: int, rng, chunk: int = 50) -> np.ndarray:
+    """Moving-block bootstrap of the column sums of ``parts`` (rows in time
+    order, one day): returns an (n_boot, columns) array.
+
+    Each sample joins ceil(n / block) runs of ``block`` consecutive rows, each
+    starting anywhere in the day, so it keeps the dependence between
+    neighbouring rows up to the block length. Its length is slightly above n,
+    which does not matter for metrics that are ratios of sums. All columns share
+    the same blocks: metrics of two forecasts computed from one sample are
+    paired."""
+    parts = np.asarray(parts, dtype=float)
+    n = len(parts)
+    block = min(block, n)
+    cum = np.vstack([np.zeros(parts.shape[1]), np.cumsum(parts, axis=0)])
+    starts = rng.integers(0, n - block + 1, size=(n_boot, -(-n // block)))
+    out = np.empty((n_boot, parts.shape[1]))
+    for i in range(0, n_boot, chunk):                  # chunks keep memory small
+        s = starts[i:i + chunk]
+        out[i:i + chunk] = (cum[s + block] - cum[s]).sum(axis=1)
     return out

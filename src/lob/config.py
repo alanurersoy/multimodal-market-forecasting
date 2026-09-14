@@ -35,6 +35,7 @@ def load_config() -> dict:
     _check_split(config["split"])
     _check_sampling(config["sampling"], config["horizons_s"])
     _check_targets(config["targets"])
+    _check_features(config["features"])
     return config
 
 
@@ -66,6 +67,17 @@ def _check_sampling(sampling: dict, horizons: list) -> None:
         raise ValueError(f"horizons must be distinct and increasing: {horizons}")
     if horizons[0] < sampling["dt_s"]:
         raise ValueError(f"the shortest horizon ({horizons[0]} s) is below dt_s")
+
+
+def _check_features(features: dict) -> None:
+    # Both sets are fixed lists without repeats, and the core is part of the full set.
+    for name in ("core", "full"):
+        if not features[name] or len(set(features[name])) != len(features[name]):
+            raise ValueError(f"features.{name} must be a non-empty list without repeats")
+    if not set(features["core"]) <= set(features["full"]):
+        raise ValueError("every core feature must also be in the full set")
+    if not 0 < features["small_notional_usd"] < features["large_notional_usd"]:
+        raise ValueError("features: need 0 < small_notional_usd < large_notional_usd")
 
 
 def _check_targets(targets: dict) -> None:
