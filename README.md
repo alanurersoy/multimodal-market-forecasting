@@ -72,6 +72,24 @@ DYLD_FALLBACK_LIBRARY_PATH="$PWD/.venv/lib/python3.9/site-packages/sklearn/.dyli
 | `11_stress_test` | Latency, market regime and feature ablation |
 | `12_summary` | All models and metrics in one place, and the key decisions |
 
+## Running the code
+
+Run the notebooks in order. Later notebooks read what earlier ones save in
+`artifacts/`: 06 builds the feature rows (07 and 08 also build them if they are
+missing), and 07, 08 and 09 save the forecasts that 10, 11 and 12 read.
+Notebook 09 is the test day and is meant to be run once.
+
+To run a notebook from the project root without opening Jupyter:
+
+```bash
+.venv/bin/jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=1800 notebooks/07_baselines_and_classical_models.ipynb
+```
+
+On macOS without Homebrew, put the `DYLD_FALLBACK_LIBRARY_PATH=...` part from
+above in front of the command. Rough run times: 01–06 a few minutes each (they
+read all the files), 07 about a minute, 08 under ten minutes, 09 five to ten
+minutes, 10–12 under a minute each.
+
 Some results are cached under `artifacts/` (not in git): feature rows
 (`rows/`), the ten-level book (`book/`) and the forecasts (`forecasts/`). The
 first run of notebook 06 builds the feature rows (about 15 s per AMZN or TSLA
