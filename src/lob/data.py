@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-# --- data contract (see notebook 01) ---
+# --- data contract ---
 
 SYMBOLS = ("AMZN", "TSLA", "BRK.B")
 

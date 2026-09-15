@@ -36,8 +36,8 @@ def day_features(msg: pd.DataFrame, book: pd.DataFrame, grid: pd.DataFrame,
     Direction:
         past_ret_<w>s   mid-price change over w s, divided by the volatility
                         expected over w s (from the last 300 s)
-        ofi_<w>s        order flow imbalance at level 1 (Cont, Kukanov and
-                        Stoikov, 2014), divided by recent level-1 depth
+        ofi_<w>s        order flow imbalance at level 1, divided by recent 
+                        level-1 depth
         tflow_<w>s      (aggressive buys - aggressive sells) / total volume; 0 if
                         nothing traded
         imb_L<k>        (bid - ask) / (bid + ask) shares over the first k levels
