@@ -8,8 +8,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# Notebook outputs are stripped before committing (see README)
-# — keep this comment as a reminder, outputs themselves live inside the .ipynb.
+# Notebooks are committed with their outputs, so results can be read on GitHub.
 
 # Model artefacts / intermediate results
 artifacts/
